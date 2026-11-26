@@ -276,10 +276,22 @@ function validate(fields, body, { partial = false } = {}) {
     }
 
     switch (f.type) {
+      case 'text':
+      case 'longtext':
+      case 'json': {
+        if (typeof raw === 'object' && raw !== null) {
+          out[f.name] = JSON.stringify(raw);
+        } else {
+          out[f.name] = raw !== undefined && raw !== null ? String(raw) : null;
+        }
+        break;
+      }
       case 'string': {
-        const v = sanitizeText(raw);
+        const isJsonOrLongField = ['items_detail', 'extra_items', 'checklist', 'data', 'proof_image'].includes(f.name);
+        const v = typeof raw === 'object' && raw !== null ? JSON.stringify(raw) : sanitizeText(raw);
+        const maxLimit = f.max || (isJsonOrLongField ? 1000000 : 255);
         if (f.min && v.length < f.min) errors[f.name] = `${label} minimal ${f.min} karakter`;
-        else if (v.length > (f.max || 255)) errors[f.name] = `${label} maksimal ${f.max || 255} karakter`;
+        else if (v.length > maxLimit) errors[f.name] = `${label} maksimal ${maxLimit} karakter`;
         else out[f.name] = v;
         break;
       }
@@ -1473,8 +1485,8 @@ registerCrud({
     field('receiver_signature', 'path', { label: 'TTD penerima' }),
     field('proof_image', 'path', { label: 'Foto Bukti Serah Terima' }),
     field('notes', 'string', { label: 'Catatan', max: 500 }),
-    field('items_detail', 'string', { label: 'Rincian Instrumen' }),
-    field('extra_items', 'string', { label: 'Alat Satuan Tambahan' }),
+    field('items_detail', 'text', { label: 'Rincian Instrumen' }),
+    field('extra_items', 'text', { label: 'Alat Satuan Tambahan' }),
     field('checklist_status', 'string', { label: 'Status Kelengkapan', max: 50 }),
   ],
   async beforeCreate(conn, data, ctx) {
@@ -2316,8 +2328,8 @@ registerCrud({
     field('barcode', 'string', { label: 'Barcode', max: 50 }),
     field('unit_id', 'int', { required: true, min: 1, label: 'Unit tujuan' }),
     field('quantity', 'int', { required: true, min: 1, label: 'Jumlah' }),
-    field('items_detail', 'string', { label: 'Rincian Set' }),
-    field('extra_items', 'string', { label: 'Alat Satuan' }),
+    field('items_detail', 'text', { label: 'Rincian Set' }),
+    field('extra_items', 'text', { label: 'Alat Satuan' }),
     field('gauze_type', 'string', { label: 'Jenis Kasa', max: 100 }),
     field('officer', 'string', { required: true, label: 'Petugas CSSD', max: 100 }),
     field('officer_signature', 'path', { label: 'TTD Petugas CSSD' }),
@@ -2850,6 +2862,8 @@ registerCrud({
     field('receiver_name', 'string', { required: true, label: 'Petugas penerima (Unit)', max: 100 }),
     field('receiver_signature', 'path', { label: 'TTD Petugas Unit' }),
     field('proof_image', 'path', { label: 'Foto Bukti Serah Terima' }),
+    field('items_detail', 'text', { label: 'Rincian Set' }),
+    field('extra_items', 'text', { label: 'Alat Satuan' }),
     field('notes', 'string', { label: 'Catatan', max: 500 }),
   ],
   async beforeCreate(conn, data, ctx) {
@@ -5168,8 +5182,9 @@ router.post('/bmhp-adjustment', auth, allow('admin', 'petugas'), wrap(async (req
   });
 }));
 
-// ---------- BMHP: Bulk Import Data Excel (Saldo Awal, Master Data & Multi-Tahun Anggaran Dinamis) ----------
+// ---------- BMHP: Bulk Import Data Excel (Buku Bantu CSSD, Saldo Awal, Master Data & Kartu Stok) ----------
 router.post('/bmhp-bulk-import', auth, allow('admin', 'petugas'), wrap(async (req, res) => {
+  await ensureBmhpBatchesAndTables(pool);
   await ensureBmhpEnhancementColumns(pool);
   const body = req.body || {};
   const items = Array.isArray(body.items) ? body.items : [];
@@ -5177,95 +5192,167 @@ router.post('/bmhp-bulk-import', auth, allow('admin', 'petugas'), wrap(async (re
     throw new HttpError(422, 'Tidak ada data item BMHP yang dikirim untuk diimport.');
   }
 
-  const defaultFiscalYear = sanitizeText(body.fiscal_year || body.default_fiscal_year) || String(new Date().getFullYear());
-  const defaultBudgetSource = sanitizeText(body.budget_source || body.default_budget_source) || 'BLUD';
+  const defaultFiscalYear = (sanitizeText(body.fiscal_year || body.default_fiscal_year) || String(new Date().getFullYear())).slice(0, 10);
+  const defaultBudgetSource = (sanitizeText(body.budget_source || body.default_budget_source) || 'BLUD').slice(0, 50);
   const duplicateStrategy = ['skip', 'update', 'add'].includes(body.duplicate_strategy) ? body.duplicate_strategy : 'skip';
-  const officerName = sanitizeText(body.officer) || req.user.name || 'Petugas CSSD';
+  const officerName = (sanitizeText(body.officer) || req.user.name || 'Petugas CSSD').slice(0, 100);
 
   let importedCount = 0;
   let updatedCount = 0;
   let skippedCount = 0;
   let totalStockAdded = 0;
+  let totalTxImported = 0;
   const affectedItemIds = new Set();
   const processedRows = [];
+
+  const insertMovementTx = async (conn, {
+    itemId, type, docNumber, docType, quantity, fiscalYear, budgetSource,
+    batchId, batchNo, expiryDate, unitPrice, trxDate, purpose, notes, stockAfter,
+  }) => {
+    await conn.query(`
+      INSERT INTO bmhp_transactions
+      (bmhp_item_id, type, doc_number, doc_type, quantity, fiscal_year, budget_source, batch_id, batch_no, expiry_date, unit_name, unit_price, total_price, officer, receiver_name, trx_date, trx_time, purpose, notes, stock_after)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Instalasi CSSD', ?, ?, ?, 'Instalasi CSSD', ?, '08:00:00 WIB', ?, ?, ?)
+    `, [
+      itemId,
+      type,
+      docNumber.slice(0, 60),
+      docType.slice(0, 30),
+      quantity,
+      fiscalYear,
+      budgetSource,
+      batchId,
+      batchNo,
+      expiryDate,
+      unitPrice,
+      quantity * unitPrice,
+      officerName,
+      trxDate,
+      purpose.slice(0, 255),
+      notes.slice(0, 500),
+      stockAfter,
+    ]);
+    totalTxImported += 1;
+  };
 
   await withTx(async (conn) => {
     for (let i = 0; i < items.length; i++) {
       const row = items[i];
-      const rawName = sanitizeText(row.name || row.item_name);
+      const rawName = (sanitizeText(row.name || row.item_name) || '').slice(0, 150);
       if (!rawName) continue;
 
-      const qty = parseInt(row.initial_stock ?? row.quantity ?? row.stock ?? 0, 10);
-      const initialQty = isNaN(qty) || qty < 0 ? 0 : qty;
-      const fiscalYear = sanitizeText(row.fiscal_year) || defaultFiscalYear;
-      const budgetSource = sanitizeText(row.budget_source) || defaultBudgetSource;
-      const batchNo = sanitizeText(row.batch_no || row.lot_no) || `BATCH-${fiscalYear}-01`;
-      const expiryDate = row.expiry_date ? String(row.expiry_date).slice(0, 10) : null;
-      const unitLabel = sanitizeText(row.unit_label || row.unit) || 'pcs';
-      const category = sanitizeText(row.category) || 'Kemasan Steril';
-      const itemType = sanitizeText(row.item_type || row.type);
-      const spec = sanitizeText(row.specification || row.spec);
-      const packagingLabel = sanitizeText(row.packaging_label || row.kemasan) || unitLabel;
+      const rawTxList = Array.isArray(row.transactions) ? row.transactions : [];
+      const hasMovements = Boolean(row.has_movements || rawTxList.length > 0);
+      const rawOpening = row.opening_stock ?? (hasMovements ? 0 : (row.initial_stock ?? row.quantity ?? row.stock ?? 0));
+      const openingQty = Math.max(Math.round(Number(rawOpening) || 0), 0);
+
+      const fiscalYear = (sanitizeText(row.fiscal_year) || defaultFiscalYear).slice(0, 10);
+      const budgetSource = (sanitizeText(row.budget_source) || defaultBudgetSource).slice(0, 50);
+      const batchNo = (sanitizeText(row.batch_no || row.lot_no) || `BATCH-${fiscalYear}-${String(i + 1).padStart(2, '0')}`).slice(0, 50);
+      const expiryDate = row.expiry_date && /^\d{4}-\d{2}-\d{2}/.test(String(row.expiry_date)) ? String(row.expiry_date).slice(0, 10) : null;
+      const unitLabel = (sanitizeText(row.unit_label || row.unit) || 'pcs').slice(0, 30);
+      const category = (sanitizeText(row.category) || 'Kemasan Steril').slice(0, 100);
+      const itemType = sanitizeText(row.item_type || row.type)?.slice(0, 100) || null;
+      const spec = sanitizeText(row.specification || row.spec)?.slice(0, 255) || null;
+      const packagingLabel = (sanitizeText(row.packaging_label || row.kemasan) || unitLabel).slice(0, 50);
       const contentsPerPackage = parseInt(row.contents_per_package || row.isi, 10) || 1;
-      const accountCode = sanitizeText(row.account_code || row.kode_rekening);
-      const storageLocation = sanitizeText(row.storage_location || row.lokasi) || 'Gudang BMHP CSSD';
-      const brand = sanitizeText(row.brand || row.merek);
-      const manufacturer = sanitizeText(row.manufacturer || row.produsen);
-      const unitPrice = parseFloat(row.unit_price || row.harga_satuan) || 0;
-      const minStock = parseInt(row.min_stock, 10) || 10;
-      const notes = sanitizeText(row.notes) || `Saldo Awal Tahun Anggaran ${fiscalYear} (${budgetSource})`;
+      const accountCode = sanitizeText(row.account_code || row.kode_rekening)?.slice(0, 50) || null;
+      const storageLocation = (sanitizeText(row.storage_location || row.lokasi) || 'Gudang BMHP CSSD').slice(0, 100);
+      const brand = sanitizeText(row.brand || row.merek)?.slice(0, 100) || null;
+      const manufacturer = sanitizeText(row.manufacturer || row.produsen)?.slice(0, 150) || null;
+      const unitPrice = Math.max(parseFloat(row.unit_price || row.harga_satuan) || 0, 0);
+      const minStock = Math.max(parseInt(row.min_stock, 10) || 10, 0);
+      const notes = (sanitizeText(row.notes) || `Saldo Awal Tahun Anggaran ${fiscalYear} (${budgetSource})`).slice(0, 500);
+
+      // Urutkan transaksi secara kronologis (pada tanggal sama: SALDO_AWAL -> MASUK -> KELUAR)
+      const txOrder = { SALDO_AWAL: 0, MASUK: 1, KELUAR: 2 };
+      const sortedTxs = rawTxList
+        .map((tx) => ({
+          type: ['SALDO_AWAL', 'MASUK', 'KELUAR'].includes(String(tx.type || '').toUpperCase())
+            ? String(tx.type).toUpperCase()
+            : 'MASUK',
+          quantity: Math.max(Math.round(Number(tx.quantity) || 0), 0),
+          trx_date: tx.trx_date && /^\d{4}-\d{2}-\d{2}/.test(String(tx.trx_date)) ? String(tx.trx_date).slice(0, 10) : `${fiscalYear}-01-01`,
+          unit_price: Math.max(parseFloat(tx.unit_price) || unitPrice || 0, 0),
+          notes: sanitizeText(tx.notes) || 'Import Buku Bantu BMHP',
+        }))
+        .filter((tx) => tx.quantity > 0)
+        .sort((a, b) => {
+          const cmp = a.trx_date.localeCompare(b.trx_date);
+          return cmp !== 0 ? cmp : (txOrder[a.type] ?? 9) - (txOrder[b.type] ?? 9);
+        });
 
       // 1. Temukan atau Buat Master Item di bmhp_items
+      // Utamakan pencarian berdasarkan NAMA BARANG karena Kode Barang Persediaan RSUD (mis. 1.1.7.01.04.02.002) bisa dipakai oleh beberapa ukuran barang berbeda
       let itemId = row.bmhp_item_id ? Number(row.bmhp_item_id) : null;
       let itemRow = null;
 
       if (itemId) {
         [[itemRow]] = await conn.query('SELECT * FROM bmhp_items WHERE id = ? FOR UPDATE', [itemId]);
       }
-      const itemCode = sanitizeText(row.code || row.item_code);
-      const barcode = sanitizeText(row.barcode) || itemCode;
-      if (!itemRow && itemCode) {
-        [[itemRow]] = await conn.query('SELECT * FROM bmhp_items WHERE code = ? OR barcode = ? LIMIT 1 FOR UPDATE', [itemCode, itemCode]);
-        if (itemRow) itemId = itemRow.id;
-      }
+      const rawItemCode = sanitizeText(row.code || row.item_code)?.slice(0, 50) || null;
+      const rawBarcode = sanitizeText(row.barcode)?.slice(0, 50) || null;
+      const nuspCode = (sanitizeText(row.nusp) || rawItemCode)?.slice(0, 50) || null;
+
       if (!itemRow) {
-        [[itemRow]] = await conn.query('SELECT * FROM bmhp_items WHERE name = ? LIMIT 1 FOR UPDATE', [rawName]);
+        [[itemRow]] = await conn.query('SELECT * FROM bmhp_items WHERE LOWER(TRIM(name)) = LOWER(?) LIMIT 1 FOR UPDATE', [rawName]);
         if (itemRow) itemId = itemRow.id;
       }
 
       if (!itemRow) {
         const [[maxIdRow]] = await conn.query('SELECT MAX(id) AS max_id FROM bmhp_items');
-        const nextId = (maxIdRow?.max_id || 0) + 1;
-        const genCode = itemCode || `BMHP-${String(nextId).padStart(4, '0')}`;
-        const genBarcode = barcode || genCode;
+        let nextSeq = (maxIdRow?.max_id || 0) + 1;
+        let genCode = (rawItemCode || `BMHP-${String(nextSeq).padStart(4, '0')}`).slice(0, 30);
+
+        // Pastikan code & barcode unik (cegah ER_DUP_ENTRY jika Kode Barang golongan RSUD sama untuk beberapa item berbeda)
+        let suffix = 1;
+        while (suffix < 500) {
+          const [[dupCode]] = await conn.query('SELECT id FROM bmhp_items WHERE code = ? OR barcode = ? LIMIT 1', [genCode, genCode]);
+          if (!dupCode) break;
+          suffix += 1;
+          if (rawItemCode) {
+            const sufStr = `-${suffix}`;
+            genCode = `${rawItemCode.slice(0, 30 - sufStr.length)}${sufStr}`;
+          } else {
+            nextSeq += 1;
+            genCode = `BMHP-${String(nextSeq).padStart(4, '0')}`;
+          }
+        }
+
+        let genBarcode = (rawBarcode || genCode).slice(0, 50);
+        const [[dupBarcode]] = await conn.query('SELECT id FROM bmhp_items WHERE barcode = ? LIMIT 1', [genBarcode]);
+        if (dupBarcode) genBarcode = genCode;
 
         const [insRes] = await conn.query(`
           INSERT INTO bmhp_items (
             code, barcode, name, category, item_type, specification, unit_label,
             initial_stock, stock, min_stock, batch_no, expiry_date, is_active,
             brand, manufacturer, packaging_label, contents_per_package, account_code,
-            default_budget_source, reference_price, storage_location
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+            default_budget_source, reference_price, storage_location, nusp
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, [
-          genCode, genBarcode, rawName, category, itemType || null, spec || null, unitLabel,
+          genCode, genBarcode, rawName, category, itemType, spec, unitLabel,
           minStock, batchNo, expiryDate,
-          brand || null, manufacturer || null, packagingLabel || null, contentsPerPackage, accountCode || null,
-          budgetSource, unitPrice, storageLocation
+          brand, manufacturer, packagingLabel, contentsPerPackage, accountCode,
+          budgetSource, unitPrice, storageLocation, nuspCode
         ]);
         itemId = insRes.insertId;
         [[itemRow]] = await conn.query('SELECT * FROM bmhp_items WHERE id = ?', [itemId]);
       } else {
         await conn.query(`
           UPDATE bmhp_items
-          SET specification = COALESCE(specification, ?),
-              item_type = COALESCE(item_type, ?),
-              account_code = COALESCE(account_code, ?),
-              storage_location = COALESCE(storage_location, ?),
-              packaging_label = COALESCE(packaging_label, ?),
-              brand = COALESCE(brand, ?),
-              manufacturer = COALESCE(manufacturer, ?)
+          SET specification = COALESCE(NULLIF(specification, ''), ?),
+              item_type = COALESCE(NULLIF(item_type, ''), ?),
+              unit_label = COALESCE(NULLIF(?, ''), unit_label),
+              account_code = COALESCE(NULLIF(account_code, ''), ?),
+              storage_location = COALESCE(NULLIF(storage_location, ''), ?),
+              packaging_label = COALESCE(NULLIF(packaging_label, ''), ?),
+              brand = COALESCE(NULLIF(brand, ''), ?),
+              manufacturer = COALESCE(NULLIF(manufacturer, ''), ?),
+              nusp = COALESCE(NULLIF(nusp, ''), ?),
+              reference_price = CASE WHEN ? > 0 THEN ? ELSE reference_price END
           WHERE id = ?
-        `, [spec || null, itemType || null, accountCode || null, storageLocation || null, packagingLabel || null, brand || null, manufacturer || null, itemId]);
+        `, [spec, itemType, unitLabel, accountCode, storageLocation, packagingLabel, brand, manufacturer, nuspCode, unitPrice, unitPrice, itemId]);
       }
 
       affectedItemIds.add(itemId);
@@ -5286,95 +5373,280 @@ router.post('/bmhp-bulk-import', auth, allow('admin', 'petugas'), wrap(async (re
           processedRows.push({ name: rawName, batch_no: batchNo, status: 'SKIPPED', message: 'Batch sudah ada (dilewati)' });
           continue;
         } else if (duplicateStrategy === 'update') {
-          const diff = initialQty - existingBatch.initial_stock;
-          batchStock = Math.max(existingBatch.stock + diff, 0);
-          await conn.query(`
-            UPDATE bmhp_batches
-            SET initial_stock = ?, stock = ?, expiry_date = COALESCE(?, expiry_date), unit_price = COALESCE(?, unit_price), updated_at = NOW()
-            WHERE id = ?
-          `, [initialQty, batchStock, expiryDate, unitPrice || null, existingBatch.id]);
           batchId = existingBatch.id;
-          updatedCount++;
-          totalStockAdded += diff;
-
-          const [[saTx]] = await conn.query(`
-            SELECT id FROM bmhp_transactions
-            WHERE bmhp_item_id = ? AND batch_id = ? AND type = 'SALDO_AWAL'
-            LIMIT 1 FOR UPDATE
-          `, [itemId, batchId]);
-
-          if (saTx) {
+          if (hasMovements) {
+            await conn.query(
+              "DELETE FROM bmhp_transactions WHERE bmhp_item_id = ? AND batch_id = ? AND (doc_number LIKE 'IMP-%' OR doc_number LIKE 'SA-%')",
+              [itemId, batchId]
+            );
+            let running = 0;
+            if (openingQty > 0) {
+              running += openingQty;
+              await insertMovementTx(conn, {
+                itemId,
+                type: 'SALDO_AWAL',
+                docNumber: `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`,
+                docType: 'SALDO_AWAL',
+                quantity: openingQty,
+                fiscalYear,
+                budgetSource,
+                batchId,
+                batchNo,
+                expiryDate,
+                unitPrice,
+                trxDate: `${fiscalYear}-01-01`,
+                purpose: 'Saldo Awal Persediaan',
+                notes,
+                stockAfter: running,
+              });
+            }
+            for (let tIdx = 0; tIdx < sortedTxs.length; tIdx++) {
+              const tx = sortedTxs[tIdx];
+              running = tx.type === 'KELUAR' ? running - tx.quantity : running + tx.quantity;
+              await insertMovementTx(conn, {
+                itemId,
+                type: tx.type,
+                docNumber: `IMP-${tx.type === 'KELUAR' ? 'OUT' : 'IN'}-${fiscalYear}-${batchId}-${tIdx + 1}`,
+                docType: tx.type === 'KELUAR' ? 'NPB' : 'PENERIMAAN',
+                quantity: tx.quantity,
+                fiscalYear,
+                budgetSource,
+                batchId,
+                batchNo,
+                expiryDate,
+                unitPrice: tx.unit_price,
+                trxDate: tx.trx_date,
+                purpose: tx.type === 'KELUAR' ? 'Pengeluaran Harian Buku Bantu BMHP' : 'Penerimaan Buku Bantu BMHP',
+                notes: tx.notes,
+                stockAfter: Math.max(running, 0),
+              });
+            }
+            batchStock = Math.max(running, 0);
+            totalStockAdded += (batchStock - existingBatch.stock);
             await conn.query(`
-              UPDATE bmhp_transactions
-              SET quantity = ?, unit_price = ?, total_price = ?, expiry_date = ?, notes = ?, stock_after = ?
+              UPDATE bmhp_batches
+              SET initial_stock = ?, stock = ?, expiry_date = COALESCE(?, expiry_date), unit_price = CASE WHEN ? > 0 THEN ? ELSE unit_price END, updated_at = NOW()
               WHERE id = ?
-            `, [initialQty, unitPrice, initialQty * unitPrice, expiryDate, notes, batchStock, saTx.id]);
+            `, [openingQty, batchStock, expiryDate, unitPrice, unitPrice, batchId]);
+            updatedCount++;
+            processedRows.push({ name: rawName, batch_no: batchNo, status: 'UPDATED', message: `Batch & ${sortedTxs.length} riwayat transaksi diperbarui` });
           } else {
-            const docNumber = `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`;
-            const trxDate = `${fiscalYear}-01-01`;
+            const diff = openingQty - existingBatch.initial_stock;
+            batchStock = Math.max(existingBatch.stock + diff, 0);
             await conn.query(`
-              INSERT INTO bmhp_transactions
-              (bmhp_item_id, type, doc_number, doc_type, quantity, fiscal_year, budget_source, batch_id, batch_no, expiry_date, unit_name, unit_price, total_price, officer, receiver_name, trx_date, trx_time, purpose, notes, stock_after)
-              VALUES (?, 'SALDO_AWAL', ?, 'SALDO_AWAL', ?, ?, ?, ?, ?, ?, 'Instalasi CSSD', ?, ?, ?, 'Instalasi CSSD', ?, '00:00:00 WIB', 'Saldo Awal Persediaan', ?, ?)
-            `, [
-              itemId, docNumber, initialQty, fiscalYear, budgetSource, batchId, batchNo, expiryDate,
-              unitPrice, initialQty * unitPrice, officerName, trxDate, notes, batchStock
-            ]);
-          }
-          processedRows.push({ name: rawName, batch_no: batchNo, status: 'UPDATED', message: 'Saldo awal diperbarui' });
-        } else if (duplicateStrategy === 'add') {
-          batchStock = existingBatch.stock + initialQty;
-          await conn.query(`
-            UPDATE bmhp_batches
-            SET initial_stock = initial_stock + ?, stock = stock + ?, expiry_date = COALESCE(?, expiry_date), unit_price = COALESCE(?, unit_price), updated_at = NOW()
-            WHERE id = ?
-          `, [initialQty, initialQty, expiryDate, unitPrice || null, existingBatch.id]);
-          batchId = existingBatch.id;
-          importedCount++;
-          totalStockAdded += initialQty;
+              UPDATE bmhp_batches
+              SET initial_stock = ?, stock = ?, expiry_date = COALESCE(?, expiry_date), unit_price = CASE WHEN ? > 0 THEN ? ELSE unit_price END, updated_at = NOW()
+              WHERE id = ?
+            `, [openingQty, batchStock, expiryDate, unitPrice, unitPrice, batchId]);
+            updatedCount++;
+            totalStockAdded += diff;
 
-          const docNumber = `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`;
-          const trxDate = `${fiscalYear}-01-01`;
-          await conn.query(`
-            INSERT INTO bmhp_transactions
-            (bmhp_item_id, type, doc_number, doc_type, quantity, fiscal_year, budget_source, batch_id, batch_no, expiry_date, unit_name, unit_price, total_price, officer, receiver_name, trx_date, trx_time, purpose, notes, stock_after)
-            VALUES (?, 'SALDO_AWAL', ?, 'SALDO_AWAL', ?, ?, ?, ?, ?, ?, 'Instalasi CSSD', ?, ?, ?, 'Instalasi CSSD', ?, '00:00:00 WIB', 'Saldo Awal Persediaan', ?, ?)
-          `, [
-            itemId, docNumber, initialQty, fiscalYear, budgetSource, batchId, batchNo, expiryDate,
-            unitPrice, initialQty * unitPrice, officerName, trxDate, notes, batchStock
-          ]);
-          processedRows.push({ name: rawName, batch_no: batchNo, status: 'ADDED', message: 'Kuantitas ditambahkan ke batch' });
+            const [[saTx]] = await conn.query(`
+              SELECT id FROM bmhp_transactions
+              WHERE bmhp_item_id = ? AND batch_id = ? AND type = 'SALDO_AWAL'
+              LIMIT 1 FOR UPDATE
+            `, [itemId, batchId]);
+
+            if (saTx) {
+              await conn.query(`
+                UPDATE bmhp_transactions
+                SET quantity = ?, unit_price = ?, total_price = ?, expiry_date = ?, notes = ?, stock_after = ?
+                WHERE id = ?
+              `, [openingQty, unitPrice, openingQty * unitPrice, expiryDate, notes, batchStock, saTx.id]);
+            } else {
+              await insertMovementTx(conn, {
+                itemId,
+                type: 'SALDO_AWAL',
+                docNumber: `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`,
+                docType: 'SALDO_AWAL',
+                quantity: openingQty,
+                fiscalYear,
+                budgetSource,
+                batchId,
+                batchNo,
+                expiryDate,
+                unitPrice,
+                trxDate: `${fiscalYear}-01-01`,
+                purpose: 'Saldo Awal Persediaan',
+                notes,
+                stockAfter: batchStock,
+              });
+            }
+            processedRows.push({ name: rawName, batch_no: batchNo, status: 'UPDATED', message: 'Saldo awal diperbarui' });
+          }
+        } else if (duplicateStrategy === 'add') {
+          batchId = existingBatch.id;
+          let running = existingBatch.stock;
+          if (hasMovements) {
+            if (openingQty > 0) {
+              running += openingQty;
+              await insertMovementTx(conn, {
+                itemId,
+                type: 'SALDO_AWAL',
+                docNumber: `SA-${fiscalYear}-${batchId}-${Date.now().toString().slice(-4)}`,
+                docType: 'SALDO_AWAL',
+                quantity: openingQty,
+                fiscalYear,
+                budgetSource,
+                batchId,
+                batchNo,
+                expiryDate,
+                unitPrice,
+                trxDate: `${fiscalYear}-01-01`,
+                purpose: 'Saldo Awal Persediaan',
+                notes,
+                stockAfter: running,
+              });
+            }
+            for (let tIdx = 0; tIdx < sortedTxs.length; tIdx++) {
+              const tx = sortedTxs[tIdx];
+              running = tx.type === 'KELUAR' ? running - tx.quantity : running + tx.quantity;
+              await insertMovementTx(conn, {
+                itemId,
+                type: tx.type,
+                docNumber: `IMP-${tx.type === 'KELUAR' ? 'OUT' : 'IN'}-${fiscalYear}-${batchId}-${Date.now().toString().slice(-3)}-${tIdx + 1}`,
+                docType: tx.type === 'KELUAR' ? 'NPB' : 'PENERIMAAN',
+                quantity: tx.quantity,
+                fiscalYear,
+                budgetSource,
+                batchId,
+                batchNo,
+                expiryDate,
+                unitPrice: tx.unit_price,
+                trxDate: tx.trx_date,
+                purpose: tx.type === 'KELUAR' ? 'Pengeluaran Harian Buku Bantu BMHP' : 'Penerimaan Buku Bantu BMHP',
+                notes: tx.notes,
+                stockAfter: Math.max(running, 0),
+              });
+            }
+            batchStock = Math.max(running, 0);
+            totalStockAdded += (batchStock - existingBatch.stock);
+            await conn.query(`
+              UPDATE bmhp_batches
+              SET initial_stock = initial_stock + ?, stock = ?, expiry_date = COALESCE(?, expiry_date), unit_price = CASE WHEN ? > 0 THEN ? ELSE unit_price END, updated_at = NOW()
+              WHERE id = ?
+            `, [openingQty, batchStock, expiryDate, unitPrice, unitPrice, batchId]);
+          } else {
+            batchStock = existingBatch.stock + openingQty;
+            totalStockAdded += openingQty;
+            await conn.query(`
+              UPDATE bmhp_batches
+              SET initial_stock = initial_stock + ?, stock = stock + ?, expiry_date = COALESCE(?, expiry_date), unit_price = CASE WHEN ? > 0 THEN ? ELSE unit_price END, updated_at = NOW()
+              WHERE id = ?
+            `, [openingQty, openingQty, expiryDate, unitPrice, unitPrice, batchId]);
+            await insertMovementTx(conn, {
+              itemId,
+              type: 'SALDO_AWAL',
+              docNumber: `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`,
+              docType: 'SALDO_AWAL',
+              quantity: openingQty,
+              fiscalYear,
+              budgetSource,
+              batchId,
+              batchNo,
+              expiryDate,
+              unitPrice,
+              trxDate: `${fiscalYear}-01-01`,
+              purpose: 'Saldo Awal Persediaan',
+              notes,
+              stockAfter: batchStock,
+            });
+          }
+          importedCount++;
+          processedRows.push({ name: rawName, batch_no: batchNo, status: 'ADDED', message: 'Transaksi ditambahkan ke batch' });
         }
       } else {
+        // Buat batch baru & catat riwayat transaksi kronologis
+        let running = 0;
         const [insBatch] = await conn.query(`
           INSERT INTO bmhp_batches (bmhp_item_id, fiscal_year, budget_source, batch_no, expiry_date, initial_stock, stock, unit_price)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `, [itemId, fiscalYear, budgetSource, batchNo, expiryDate, initialQty, initialQty, unitPrice]);
+          VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+        `, [itemId, fiscalYear, budgetSource, batchNo, expiryDate, openingQty, unitPrice]);
         batchId = insBatch.insertId;
-        batchStock = initialQty;
-        importedCount++;
-        totalStockAdded += initialQty;
 
-        const docNumber = `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`;
-        const trxDate = `${fiscalYear}-01-01`;
-        await conn.query(`
-          INSERT INTO bmhp_transactions
-          (bmhp_item_id, type, doc_number, doc_type, quantity, fiscal_year, budget_source, batch_id, batch_no, expiry_date, unit_name, unit_price, total_price, officer, receiver_name, trx_date, trx_time, purpose, notes, stock_after)
-          VALUES (?, 'SALDO_AWAL', ?, 'SALDO_AWAL', ?, ?, ?, ?, ?, ?, 'Instalasi CSSD', ?, ?, ?, 'Instalasi CSSD', ?, '00:00:00 WIB', 'Saldo Awal Persediaan', ?, ?)
-        `, [
-          itemId, docNumber, initialQty, fiscalYear, budgetSource, batchId, batchNo, expiryDate,
-          unitPrice, initialQty * unitPrice, officerName, trxDate, notes, batchStock
-        ]);
-        processedRows.push({ name: rawName, batch_no: batchNo, status: 'CREATED', message: 'Saldo awal baru berhasil dibuat' });
+        if (hasMovements) {
+          if (openingQty > 0) {
+            running += openingQty;
+            await insertMovementTx(conn, {
+              itemId,
+              type: 'SALDO_AWAL',
+              docNumber: `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`,
+              docType: 'SALDO_AWAL',
+              quantity: openingQty,
+              fiscalYear,
+              budgetSource,
+              batchId,
+              batchNo,
+              expiryDate,
+              unitPrice,
+              trxDate: `${fiscalYear}-01-01`,
+              purpose: 'Saldo Awal Persediaan',
+              notes,
+              stockAfter: running,
+            });
+          }
+          for (let tIdx = 0; tIdx < sortedTxs.length; tIdx++) {
+            const tx = sortedTxs[tIdx];
+            running = tx.type === 'KELUAR' ? running - tx.quantity : running + tx.quantity;
+            await insertMovementTx(conn, {
+              itemId,
+              type: tx.type,
+              docNumber: `IMP-${tx.type === 'KELUAR' ? 'OUT' : 'IN'}-${fiscalYear}-${batchId}-${tIdx + 1}`,
+              docType: tx.type === 'KELUAR' ? 'NPB' : 'PENERIMAAN',
+              quantity: tx.quantity,
+              fiscalYear,
+              budgetSource,
+              batchId,
+              batchNo,
+              expiryDate,
+              unitPrice: tx.unit_price,
+              trxDate: tx.trx_date,
+              purpose: tx.type === 'KELUAR' ? 'Pengeluaran Harian Buku Bantu BMHP' : 'Penerimaan Buku Bantu BMHP',
+              notes: tx.notes,
+              stockAfter: Math.max(running, 0),
+            });
+          }
+          batchStock = Math.max(running, 0);
+        } else {
+          batchStock = openingQty;
+          await insertMovementTx(conn, {
+            itemId,
+            type: 'SALDO_AWAL',
+            docNumber: `SA-${fiscalYear}-${String(batchId).padStart(4, '0')}`,
+            docType: 'SALDO_AWAL',
+            quantity: openingQty,
+            fiscalYear,
+            budgetSource,
+            batchId,
+            batchNo,
+            expiryDate,
+            unitPrice,
+            trxDate: `${fiscalYear}-01-01`,
+            purpose: 'Saldo Awal Persediaan',
+            notes,
+            stockAfter: batchStock,
+          });
+        }
+
+        await conn.query('UPDATE bmhp_batches SET stock = ? WHERE id = ?', [batchStock, batchId]);
+        importedCount++;
+        totalStockAdded += batchStock;
+        processedRows.push({
+          name: rawName,
+          batch_no: batchNo,
+          status: 'CREATED',
+          message: hasMovements ? `Berhasil (${sortedTxs.length} transaksi dicatat)` : 'Saldo awal baru berhasil dibuat',
+        });
       }
     }
 
-    // 5. Rekalkulasi dan sinkronisasi total stok di bmhp_items
+    // 5. Rekalkulasi dan sinkronisasi total stok di bmhp_items (Master Data & Stok Keseluruhan)
     for (const itId of affectedItemIds) {
       const [[bStats]] = await conn.query(`
         SELECT COALESCE(SUM(stock), 0) AS total_stock,
                COALESCE(SUM(initial_stock), 0) AS total_initial,
-               MIN(CASE WHEN stock > 0 AND expiry_date IS NOT NULL THEN expiry_date END) AS earliest_ed
+               MIN(CASE WHEN stock > 0 AND expiry_date IS NOT NULL THEN expiry_date END) AS earliest_ed,
+               MAX(batch_no) AS latest_batch
         FROM bmhp_batches WHERE bmhp_item_id = ?
       `, [itId]);
 
@@ -5382,20 +5654,22 @@ router.post('/bmhp-bulk-import', auth, allow('admin', 'petugas'), wrap(async (re
         UPDATE bmhp_items
         SET stock = ?,
             initial_stock = ?,
-            expiry_date = COALESCE(?, expiry_date)
+            expiry_date = COALESCE(?, expiry_date),
+            batch_no = COALESCE(NULLIF(batch_no, ''), ?)
         WHERE id = ?
-      `, [Number(bStats?.total_stock || 0), Number(bStats?.total_initial || 0), bStats?.earliest_ed || null, itId]);
+      `, [Number(bStats?.total_stock || 0), Number(bStats?.total_initial || 0), bStats?.earliest_ed || null, bStats?.latest_batch || null, itId]);
     }
   });
 
   res.json({
     success: true,
-    message: `Bulk import selesai: ${importedCount} data baru, ${updatedCount} diperbarui, ${skippedCount} dilewati. Total saldo fisik: +${totalStockAdded}.`,
+    message: `Bulk import selesai: ${importedCount} item baru, ${updatedCount} diperbarui, ${skippedCount} dilewati (${totalTxImported} transaksi Kartu Stok). Total saldo akhir: ${totalStockAdded}.`,
     data: {
       imported_count: importedCount,
       updated_count: updatedCount,
       skipped_count: skippedCount,
       total_stock_added: totalStockAdded,
+      total_transactions: totalTxImported,
       affected_items_count: affectedItemIds.size,
       processed_rows: processedRows,
     },
