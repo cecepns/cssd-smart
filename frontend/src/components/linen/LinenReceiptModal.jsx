@@ -27,7 +27,8 @@ const buildInitialForm = (initialData) => {
     notes: initialData?.notes || '',
   };
   for (const item of LINEN_ITEMS) {
-    base[`${item.key}_in`] = initialData?.[`${item.key}_in`] ?? 0;
+    const val = initialData?.[`${item.key}_in`];
+    base[`${item.key}_in`] = val !== undefined && val !== null && Number(val) > 0 ? val : '';
   }
   return base;
 };
@@ -43,6 +44,10 @@ export default function LinenReceiptModal({ open, onClose, initialData, onSucces
   }, [open, initialData]);
 
   const handleQtyChange = (key, val) => {
+    if (val === '') {
+      setForm((prev) => ({ ...prev, [`${key}_in`]: '' }));
+      return;
+    }
     const num = Math.max(0, parseInt(val, 10) || 0);
     setForm((prev) => ({ ...prev, [`${key}_in`]: num }));
   };
@@ -63,13 +68,18 @@ export default function LinenReceiptModal({ open, onClose, initialData, onSucces
       return;
     }
 
+    const payload = { ...form };
+    for (const item of LINEN_ITEMS) {
+      payload[`${item.key}_in`] = Number(form[`${item.key}_in`]) || 0;
+    }
+
     setSaving(true);
     try {
       if (initialData?.id) {
-        await api.put(API_ENDPOINTS.LINEN_RECEIPTS.DETAIL(initialData.id), form);
+        await api.put(API_ENDPOINTS.LINEN_RECEIPTS.DETAIL(initialData.id), payload);
         toast.success('Data penerimaan linen berhasil diperbarui');
       } else {
-        await api.post(API_ENDPOINTS.LINEN_RECEIPTS.LIST, form);
+        await api.post(API_ENDPOINTS.LINEN_RECEIPTS.LIST, payload);
         toast.success('Penerimaan linen berhasil disimpan & masuk ke Kartu Stok Linen RS');
       }
       onSuccess?.();
@@ -129,6 +139,7 @@ export default function LinenReceiptModal({ open, onClose, initialData, onSucces
                 <input
                   type="number"
                   min={0}
+                  placeholder="0"
                   value={form[`${item.key}_in`]}
                   onChange={(e) => handleQtyChange(item.key, e.target.value)}
                   className="w-20 text-right rounded-md border border-slate-300 px-2 py-1 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500"

@@ -17,8 +17,6 @@ const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
-const helmet = require('helmet');
-const rateLimit = require('express-rate-limit');
 const mysql = require('mysql2/promise');
 const multer = require('multer');
 const jwt = require('jsonwebtoken');
@@ -4172,14 +4170,6 @@ router.delete('/instrument-sets/:id', auth, allow('admin'), wrap(async (req, res
 /* ============================================================
  * CUSTOM ROUTES
  * ============================================================ */
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { success: false, message: 'Terlalu banyak percobaan login, coba lagi nanti' },
-});
-
 const signToken = (user) =>
   jwt.sign(
     { id: user.id, name: user.name, username: user.username, role: user.role, unit_id: user.unit_id || null },
@@ -4198,7 +4188,7 @@ const publicUser = (u) => ({
 
 router.get('/health', (req, res) => res.json({ success: true, message: 'CSSD SMART API berjalan', time: new Date().toISOString() }));
 
-router.post('/auth/login', loginLimiter, wrap(async (req, res) => {
+router.post('/auth/login', wrap(async (req, res) => {
   const data = validate(
     [field('username', 'string', { required: true, label: 'Username', max: 50 }), field('password', 'string', { required: true, label: 'Password', max: 72 })],
     req.body
@@ -7761,7 +7751,6 @@ app.disable('x-powered-by');
 if (IS_PROD) app.set('trust proxy', 1);
 
 const corsOrigins = (env.CORS_ORIGIN || '*').split(',').map((o) => o.trim()).filter(Boolean);
-app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors({ origin: corsOrigins.includes('*') ? true : corsOrigins }));
 app.use(express.json({ limit: '1mb' }));
 
@@ -9018,35 +9007,6 @@ async function ensureNewFeatureTables() {
         KEY idx_prop_unit (unit_id),
         KEY idx_prop_status (status),
         CONSTRAINT fk_prop_unit FOREIGN KEY (unit_id) REFERENCES units (id)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-    `);
-
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS linen_receipts (
-        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-        receipt_date DATE NOT NULL,
-        duk_besar_in INT UNSIGNED NOT NULL DEFAULT 0,
-        duk_besar_out INT UNSIGNED NOT NULL DEFAULT 0,
-        duk_kecil_in INT UNSIGNED NOT NULL DEFAULT 0,
-        duk_kecil_out INT UNSIGNED NOT NULL DEFAULT 0,
-        duk_bolong_in INT UNSIGNED NOT NULL DEFAULT 0,
-        duk_bolong_out INT UNSIGNED NOT NULL DEFAULT 0,
-        duk_sedang_in INT UNSIGNED NOT NULL DEFAULT 0,
-        duk_sedang_out INT UNSIGNED NOT NULL DEFAULT 0,
-        jas_overlapping_in INT UNSIGNED NOT NULL DEFAULT 0,
-        jas_overlapping_out INT UNSIGNED NOT NULL DEFAULT 0,
-        atasan_ok_in INT UNSIGNED NOT NULL DEFAULT 0,
-        atasan_ok_out INT UNSIGNED NOT NULL DEFAULT 0,
-        handuk_kecil_in INT UNSIGNED NOT NULL DEFAULT 0,
-        handuk_kecil_out INT UNSIGNED NOT NULL DEFAULT 0,
-        signature_data LONGTEXT DEFAULT NULL,
-        officer_name VARCHAR(100) DEFAULT NULL,
-        notes TEXT DEFAULT NULL,
-        created_by INT UNSIGNED DEFAULT NULL,
-        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        PRIMARY KEY (id),
-        KEY idx_linen_receipt_date (receipt_date)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
