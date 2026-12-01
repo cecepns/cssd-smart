@@ -7558,6 +7558,202 @@ router.post('/item-proposals/:id(\\d+)/reject', auth, allow('admin'), wrap(async
 }));
 
 /* ============================================================
+ * PENERIMAAN LINEN & KARTU STOK LINEN RS
+ * ============================================================ */
+const LINEN_FIELDS = [
+  'duk_besar',
+  'duk_kecil',
+  'duk_bolong',
+  'duk_sedang',
+  'jas_overlapping',
+  'atasan_ok',
+  'handuk_kecil',
+];
+
+function parseLinenPayload(body = {}, user = {}) {
+  const receiptDate = sanitizeText(body.receipt_date || '');
+  if (!receiptDate || !/^\d{4}-\d{2}-\d{2}$/.test(receiptDate)) {
+    throw new HttpError(422, 'Tanggal Masuk wajib diisi dengan format YYYY-MM-DD');
+  }
+  const signatureData = typeof body.signature_data === 'string' && body.signature_data.startsWith('data:image/')
+    ? body.signature_data
+    : null;
+  if (!signatureData) {
+    throw new HttpError(422, 'Paraf Petugas (tanda tangan digital) wajib diisi');
+  }
+
+  const values = {
+    receipt_date: receiptDate,
+    signature_data: signatureData,
+    officer_name: sanitizeText(body.officer_name || user.name || 'Petugas CSSD').slice(0, 100),
+    notes: sanitizeText(body.notes || '').slice(0, 500) || null,
+  };
+
+  let totalIn = 0;
+  for (const key of LINEN_FIELDS) {
+    const inVal = Math.max(0, parseInt(body[`${key}_in`], 10) || 0);
+    const outVal = Math.max(0, parseInt(body[`${key}_out`], 10) || 0);
+    values[`${key}_in`] = inVal;
+    values[`${key}_out`] = outVal;
+    totalIn += inVal + outVal;
+  }
+  if (totalIn === 0) {
+    throw new HttpError(422, 'Minimal satu jenis linen harus diisi jumlahnya (> 0)');
+  }
+  return values;
+}
+
+router.get('/linen-receipts', auth, wrap(async (req, res) => {
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+  const offset = (page - 1) * limit;
+  const search = sanitizeText(req.query.search || '');
+  const month = parseInt(req.query.month, 10);
+  const year = parseInt(req.query.year, 10);
+
+  const where = [];
+  const params = [];
+  if (month >= 1 && month <= 12) {
+    where.push('MONTH(receipt_date) = ?');
+    params.push(month);
+  }
+  if (year >= 2020 && year <= 2100) {
+    where.push('YEAR(receipt_date) = ?');
+    params.push(year);
+  }
+  if (search) {
+    where.push('(officer_name LIKE ? OR notes LIKE ? OR DATE_FORMAT(receipt_date, "%Y-%m-%d") LIKE ?)');
+    const like = `%${search}%`;
+    params.push(like, like, like);
+  }
+
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM linen_receipts ${whereSql}`, params);
+  const [rows] = await pool.query(
+    `SELECT * FROM linen_receipts ${whereSql} ORDER BY receipt_date DESC, id DESC LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+
+  res.json({
+    success: true,
+    data: rows,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  });
+}));
+
+router.get('/linen-receipts/stock-card', auth, wrap(async (req, res) => {
+  const month = parseInt(req.query.month, 10) || (new Date().getMonth() + 1);
+  const year = parseInt(req.query.year, 10) || new Date().getFullYear();
+
+  const [allRows] = await pool.query(
+    `SELECT * FROM linen_receipts
+     WHERE YEAR(receipt_date) < ? OR (YEAR(receipt_date) = ? AND MONTH(receipt_date) <= ?)
+     ORDER BY receipt_date ASC, id ASC`,
+    [year, year, month]
+  );
+
+  const running = {};
+  for (const f of LINEN_FIELDS) running[f] = 0;
+
+  const monthRows = [];
+  for (const row of allRows) {
+    const d = new Date(row.receipt_date);
+    const rYear = d.getFullYear();
+    const rMonth = d.getMonth() + 1;
+
+    const computed = { ...row };
+    for (const f of LINEN_FIELDS) {
+      running[f] = running[f] + (Number(row[`${f}_in`]) || 0) - (Number(row[`${f}_out`]) || 0);
+      computed[`${f}_sisa`] = running[f];
+    }
+
+    if (rYear === year && rMonth === month) {
+      monthRows.push(computed);
+    }
+  }
+
+  res.json({
+    success: true,
+    data: monthRows,
+    meta: { month, year, balances: running },
+  });
+}));
+
+router.post('/linen-receipts', auth, wrap(async (req, res) => {
+  const v = parseLinenPayload(req.body, req.user);
+  const [result] = await pool.query(
+    `INSERT INTO linen_receipts (
+      receipt_date,
+      duk_besar_in, duk_besar_out,
+      duk_kecil_in, duk_kecil_out,
+      duk_bolong_in, duk_bolong_out,
+      duk_sedang_in, duk_sedang_out,
+      jas_overlapping_in, jas_overlapping_out,
+      atasan_ok_in, atasan_ok_out,
+      handuk_kecil_in, handuk_kecil_out,
+      signature_data, officer_name, notes, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      v.receipt_date,
+      v.duk_besar_in, v.duk_besar_out,
+      v.duk_kecil_in, v.duk_kecil_out,
+      v.duk_bolong_in, v.duk_bolong_out,
+      v.duk_sedang_in, v.duk_sedang_out,
+      v.jas_overlapping_in, v.jas_overlapping_out,
+      v.atasan_ok_in, v.atasan_ok_out,
+      v.handuk_kecil_in, v.handuk_kecil_out,
+      v.signature_data, v.officer_name, v.notes, req.user.id,
+    ]
+  );
+  const [[created]] = await pool.query('SELECT * FROM linen_receipts WHERE id = ?', [result.insertId]);
+  res.status(201).json({ success: true, data: created, message: 'Penerimaan linen berhasil disimpan' });
+}));
+
+router.put('/linen-receipts/:id(\\d+)', auth, wrap(async (req, res) => {
+  const id = parseId(req.params.id);
+  const v = parseLinenPayload(req.body, req.user);
+  const [result] = await pool.query(
+    `UPDATE linen_receipts SET
+      receipt_date = ?,
+      duk_besar_in = ?, duk_besar_out = ?,
+      duk_kecil_in = ?, duk_kecil_out = ?,
+      duk_bolong_in = ?, duk_bolong_out = ?,
+      duk_sedang_in = ?, duk_sedang_out = ?,
+      jas_overlapping_in = ?, jas_overlapping_out = ?,
+      atasan_ok_in = ?, atasan_ok_out = ?,
+      handuk_kecil_in = ?, handuk_kecil_out = ?,
+      signature_data = ?, officer_name = ?, notes = ?
+    WHERE id = ?`,
+    [
+      v.receipt_date,
+      v.duk_besar_in, v.duk_besar_out,
+      v.duk_kecil_in, v.duk_kecil_out,
+      v.duk_bolong_in, v.duk_bolong_out,
+      v.duk_sedang_in, v.duk_sedang_out,
+      v.jas_overlapping_in, v.jas_overlapping_out,
+      v.atasan_ok_in, v.atasan_ok_out,
+      v.handuk_kecil_in, v.handuk_kecil_out,
+      v.signature_data, v.officer_name, v.notes, id,
+    ]
+  );
+  if (result.affectedRows === 0) throw new HttpError(404, 'Data penerimaan linen tidak ditemukan');
+  const [[updated]] = await pool.query('SELECT * FROM linen_receipts WHERE id = ?', [id]);
+  res.json({ success: true, data: updated, message: 'Penerimaan linen berhasil diperbarui' });
+}));
+
+router.delete('/linen-receipts/:id(\\d+)', auth, wrap(async (req, res) => {
+  const id = parseId(req.params.id);
+  const [result] = await pool.query('DELETE FROM linen_receipts WHERE id = ?', [id]);
+  if (result.affectedRows === 0) throw new HttpError(404, 'Data penerimaan linen tidak ditemukan');
+  res.json({ success: true, message: 'Data penerimaan linen berhasil dihapus' });
+}));
+
+/* ============================================================
  * APP
  * ============================================================ */
 const app = express();
@@ -8822,6 +9018,35 @@ async function ensureNewFeatureTables() {
         KEY idx_prop_unit (unit_id),
         KEY idx_prop_status (status),
         CONSTRAINT fk_prop_unit FOREIGN KEY (unit_id) REFERENCES units (id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS linen_receipts (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        receipt_date DATE NOT NULL,
+        duk_besar_in INT UNSIGNED NOT NULL DEFAULT 0,
+        duk_besar_out INT UNSIGNED NOT NULL DEFAULT 0,
+        duk_kecil_in INT UNSIGNED NOT NULL DEFAULT 0,
+        duk_kecil_out INT UNSIGNED NOT NULL DEFAULT 0,
+        duk_bolong_in INT UNSIGNED NOT NULL DEFAULT 0,
+        duk_bolong_out INT UNSIGNED NOT NULL DEFAULT 0,
+        duk_sedang_in INT UNSIGNED NOT NULL DEFAULT 0,
+        duk_sedang_out INT UNSIGNED NOT NULL DEFAULT 0,
+        jas_overlapping_in INT UNSIGNED NOT NULL DEFAULT 0,
+        jas_overlapping_out INT UNSIGNED NOT NULL DEFAULT 0,
+        atasan_ok_in INT UNSIGNED NOT NULL DEFAULT 0,
+        atasan_ok_out INT UNSIGNED NOT NULL DEFAULT 0,
+        handuk_kecil_in INT UNSIGNED NOT NULL DEFAULT 0,
+        handuk_kecil_out INT UNSIGNED NOT NULL DEFAULT 0,
+        signature_data LONGTEXT DEFAULT NULL,
+        officer_name VARCHAR(100) DEFAULT NULL,
+        notes TEXT DEFAULT NULL,
+        created_by INT UNSIGNED DEFAULT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_linen_receipt_date (receipt_date)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 

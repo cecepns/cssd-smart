@@ -32,6 +32,8 @@ export const ROUTES = {
   BMHP_STOCK_CARD: '/bmhp/kartu-stok',
   BMHP_REPORT: '/bmhp/laporan',
 
+  LINEN_RECEIPTS: '/penerimaan-linen',
+
   REPORTS: '/laporan',
   REPORT: (slug) => `/laporan/${slug}`,
   TRACE: '/ketertelusuran',

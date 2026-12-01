@@ -127,4 +127,10 @@ export const API_ENDPOINTS = {
     APPROVE: (id) => `/item-proposals/${id}/approve`,
     REJECT: (id) => `/item-proposals/${id}/reject`,
   },
+
+  // Penerimaan Linen & Kartu Stok Linen RS
+  LINEN_RECEIPTS: {
+    ...crud('/linen-receipts'),
+    STOCK_CARD: '/linen-receipts/stock-card',
+  },
 };

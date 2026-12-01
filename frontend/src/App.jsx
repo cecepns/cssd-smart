@@ -33,6 +33,7 @@ import {
 const LoginPage = lazy(() => import('@/pages/LoginPage'));
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
 const InstrumentSetsPage = lazy(() => import('@/pages/InstrumentSetsPage'));
+const LinenReceiptsPage = lazy(() => import('@/pages/LinenReceiptsPage'));
 const TraceabilityPage = lazy(() => import('@/pages/TraceabilityPage'));
 const BmhpHubPage = lazy(() => import('@/pages/BmhpHubPage'));
 const BmhpAdjustmentPage = lazy(() => import('@/pages/BmhpAdjustmentPage'));
@@ -103,6 +104,7 @@ export default function App() {
               <Route path={ROUTES.BMHP_DOCUMENTS} element={<BmhpDocumentsPage />} />
               <Route path={ROUTES.BMHP_STOCK} element={resource(bmhpItemsConfig)} />
               <Route path={ROUTES.CLIMATE_MONITORING} element={<ClimateMonitoringPage />} />
+              <Route path={ROUTES.LINEN_RECEIPTS} element={<LinenReceiptsPage />} />
             </Route>
 
             <Route element={<Protected adminOnly />}>
