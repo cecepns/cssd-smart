@@ -271,19 +271,22 @@ export default function BmhpBulkImportModal({ open, onClose, onSuccess }) {
     }));
   };
 
-  // Quick Bulk Fill Batch & ED
+  // Quick Bulk Fill Batch & ED (Opsional: tidak wajib diisi jika barang tidak memiliki ED)
   const handleApplyBulkBatchEd = () => {
-    if (!bulkBatchPrefix.trim() && !bulkExpiryDate) {
-      toast.error('Isi Batch/Lot atau Tanggal ED terlebih dahulu untuk diterapkan.');
+    const batchVal = bulkBatchPrefix.trim();
+    if (!batchVal && !bulkExpiryDate) {
+      toast('Batch/Lot dan ED bersifat opsional. Anda dapat langsung melanjutkan proses import tanpa mengisinya.', {
+        icon: 'ℹ️',
+      });
       return;
     }
     setOverrides((prev) => {
       const next = { ...prev };
-      parsedRows.forEach((r, idx) => {
+      parsedRows.forEach((r) => {
         const cur = next[r.groupKey] || {};
         const patch = { ...cur };
-        if (bulkBatchPrefix.trim()) {
-          patch.batch_no = `${bulkBatchPrefix.trim()}-${String(idx + 1).padStart(2, '0')}`;
+        if (batchVal && !r.batch_no) {
+          patch.batch_no = batchVal;
         }
         if (bulkExpiryDate && !r.expiry_date) {
           patch.expiry_date = bulkExpiryDate;
@@ -292,7 +295,7 @@ export default function BmhpBulkImportModal({ open, onClose, onSuccess }) {
       });
       return next;
     });
-    toast.success('Batch/Lot dan ED berhasil diterapkan ke daftar preview!');
+    toast.success('Batch/Lot dan ED berhasil diterapkan ke baris yang masih kosong!');
   };
 
   // Filtered rows for preview table
@@ -632,10 +635,10 @@ export default function BmhpBulkImportModal({ open, onClose, onSuccess }) {
                 </span>
                 <input
                   type="text"
-                  placeholder="Prefix Batch (mis. LOT-2026)"
+                  placeholder="Nomor Batch / Lot Asli (Opsional)"
                   value={bulkBatchPrefix}
                   onChange={(e) => setBulkBatchPrefix(e.target.value)}
-                  className="w-40 rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-mono"
+                  className="w-48 rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-mono"
                 />
                 <div className="inline-flex items-center gap-1">
                   <Calendar size={12} className="text-amber-700" />
