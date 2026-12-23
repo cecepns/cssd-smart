@@ -742,20 +742,24 @@ export default function BmhpBulkImportModal({ open, onClose, onSuccess }) {
                                 </span>
                               )}
                               {row.status === 'warning' && (
-                                <span
-                                  className="inline-flex items-center gap-0.5 rounded bg-amber-100 text-amber-800 px-1.5 py-0.5 text-[9px] font-bold"
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedRowKey(isExpanded ? null : row.groupKey)}
+                                  className="inline-flex items-center gap-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-800 px-1.5 py-0.5 text-[9px] font-bold cursor-pointer transition"
                                   title={row.warnings.join(' | ')}
                                 >
                                   <AlertTriangle size={10} /> Catatan
-                                </span>
+                                </button>
                               )}
                               {row.status === 'error' && (
-                                <span
-                                  className="inline-flex items-center gap-0.5 rounded bg-rose-100 text-rose-800 px-1.5 py-0.5 text-[9px] font-bold"
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedRowKey(isExpanded ? null : row.groupKey)}
+                                  className="inline-flex items-center gap-0.5 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 px-1.5 py-0.5 text-[9px] font-bold cursor-pointer transition"
                                   title={row.errors.join(' | ')}
                                 >
                                   <AlertCircle size={10} /> Eror
-                                </span>
+                                </button>
                               )}
                             </td>
                             <td className="py-1.5 px-2">

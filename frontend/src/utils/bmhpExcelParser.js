@@ -507,6 +507,11 @@ export function autoMapColumns(columns, dailyColumns = []) {
     (f, l) => l === 'ukuran' || l === 'merk/ukuran' || l === 'deskripsi',
   ]);
 
+  mapping.unitName = findBest([
+    (f, l) => l === 'instalasi/unit' || l === 'instalasi / unit' || l === 'instalasi' || l === 'unit',
+    (f) => f.includes('instalasi') || f.includes('ruangan') || f.includes('lokasi penyimpanan'),
+  ]);
+
   mapping.accountCode = findBest([
     (f, l) => l === 'kode rekening' || f === 'kode rekening',
     (f) => f.includes('rekening'),
@@ -759,6 +764,10 @@ export function buildBmhpImportRows(sheets, {
 
       if (isSummaryOrSpacerRow(row, map)) return;
       if (isRepeatedHeaderRow(row, map)) return;
+
+      // Filter hanya data Instalasi/Unit CSSD (abaikan Farmasi / unit lain)
+      const rawUnitName = String(getCell(row, map.unitName) || '').trim();
+      if (rawUnitName && !/cssd/i.test(rawUnitName)) return;
 
       const rawName = String(getCell(row, map.name) || '').trim();
       const rawCode = String(getCell(row, map.code) || '').trim();
