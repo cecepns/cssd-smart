@@ -89,10 +89,10 @@ export default function DashboardPage() {
                   src="/video.mp4"
                   autoPlay
                   loop
-                  muted
                   playsInline
                   controls
-                  className="w-full max-h-[360px] object-cover block"
+                  preload="metadata"
+                  className="aspect-video w-full max-h-[360px] object-contain bg-slate-950 block"
                 />
               </div>
             </div>
