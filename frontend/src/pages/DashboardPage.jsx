@@ -81,16 +81,41 @@ export default function DashboardPage() {
           {/* Glow latar halus */}
           <div className="pointer-events-none absolute -top-20 left-1/3 h-64 w-64 rounded-full bg-sky-300/25 blur-3xl" />
 
-          <div className="relative overflow-hidden rounded-3xl bg-slate-950">
-            <video
-              src="/video.mp4"
-              autoPlay
-              loop
-              muted
-              playsInline
-              controls
-              className="w-full max-h-[440px] object-cover block"
-            />
+          <div className="relative grid items-stretch lg:grid-cols-[1.05fr_0.95fr] xl:grid-cols-[1.08fr_0.92fr]">
+            {/* Kolom Kiri: Video Selamat Datang CSSD SMART */}
+            <div className="relative z-10 flex items-center justify-center p-3 sm:p-5 lg:p-6">
+              <div className="w-full overflow-hidden rounded-2xl bg-slate-950 shadow-md">
+                <video
+                  src="/video.mp4"
+                  autoPlay
+                  loop
+                  muted
+                  playsInline
+                  controls
+                  className="w-full max-h-[360px] object-cover block"
+                />
+              </div>
+            </div>
+
+            {/* Kolom Kanan: Foto Petugas CSSD seperti sebelumnya */}
+            <div className="relative flex min-h-[280px] sm:min-h-[360px] lg:min-h-[410px] items-end justify-center overflow-hidden">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 left-0 z-10 hidden w-16 bg-gradient-to-r from-[#EBF5FF] via-[#EBF5FF]/50 to-transparent lg:block"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-0 z-10 h-8 bg-gradient-to-b from-[#EDF6FF] to-transparent lg:hidden"
+              />
+              <img
+                src={officerPhoto}
+                alt="Petugas CSSD RSUD Serpong Utara"
+                className="h-full w-full object-cover object-[center_top] sm:object-[28%_top] lg:object-[25%_top] scale-105 transition-transform duration-300"
+                onError={(e) => {
+                  e.currentTarget.src = '/foto-1.jpeg';
+                }}
+              />
+            </div>
           </div>
         </section>
 
